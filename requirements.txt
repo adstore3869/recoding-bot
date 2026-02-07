@@ -25,6 +25,9 @@ uvicorn>=0.23.0
 jinja2>=3.1.0
 python-multipart>=0.0.6
 
+# AI API Clients
+httpx>=0.25.0                # HTTP client for AI API calls
+
 # Utilities
 pyyaml>=6.0
 Pillow>=10.0.0

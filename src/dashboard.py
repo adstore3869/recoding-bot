@@ -21,27 +21,22 @@ _db = None
 _reid = None
 _behavior = None
 _camera_manager = None
+_face_recognizer = None
+_ai_analyzer = None
 
 
-def init_dashboard(db, reid, behavior, camera_manager):
-    global _db, _reid, _behavior, _camera_manager
+def init_dashboard(db, reid, behavior, camera_manager,
+                   face_recognizer=None, ai_analyzer=None):
+    global _db, _reid, _behavior, _camera_manager, _face_recognizer, _ai_analyzer
     _db = db
     _reid = reid
     _behavior = behavior
     _camera_manager = camera_manager
+    _face_recognizer = face_recognizer
+    _ai_analyzer = ai_analyzer
 
 
 # ── REST API ──
-
-@app.get("/api/status")
-def get_status():
-    """시스템 전체 상태"""
-    return {
-        "status": "running",
-        "timestamp": datetime.now().isoformat(),
-        "cameras_active": _camera_manager.camera_count if _camera_manager else 0,
-        "persons_tracked": _reid.get_person_count() if _reid else 0,
-    }
 
 
 @app.get("/api/persons")
@@ -140,6 +135,98 @@ def get_recent_events(limit: int = Query(100, ge=1, le=1000)):
     }
 
 
+# ── 얼굴 인식 API ──
+
+@app.get("/api/faces")
+def get_faces(limit: int = Query(50, ge=1, le=500)):
+    """인식된 얼굴 목록 (촬영 횟수, 신뢰도 포함)"""
+    if _face_recognizer:
+        faces = _face_recognizer.get_all_faces()
+        result = []
+        for fid, rec in list(faces.items())[:limit]:
+            result.append({
+                "face_id": rec.face_id,
+                "sample_count": rec.sample_count,
+                "confidence": round(rec.confidence_score, 3),
+                "first_seen": datetime.fromtimestamp(rec.first_seen).isoformat(),
+                "last_seen": datetime.fromtimestamp(rec.last_seen).isoformat(),
+                "camera_history": rec.camera_history,
+            })
+        result.sort(key=lambda x: x["sample_count"], reverse=True)
+        return {"faces": result, "total": len(faces)}
+    if _db:
+        return {"faces": _db.get_all_faces(limit), "total": 0}
+    return {"faces": [], "total": 0}
+
+
+@app.get("/api/faces/{face_id}")
+def get_face_detail(face_id: str):
+    """특정 얼굴 상세 정보"""
+    if _face_recognizer:
+        rec = _face_recognizer.get_face(face_id)
+        if rec:
+            return {
+                "face_id": rec.face_id,
+                "sample_count": rec.sample_count,
+                "confidence": round(rec.confidence_score, 3),
+                "first_seen": datetime.fromtimestamp(rec.first_seen).isoformat(),
+                "last_seen": datetime.fromtimestamp(rec.last_seen).isoformat(),
+                "camera_history": rec.camera_history,
+                "snapshot_path": rec.snapshot_path,
+            }
+    if _db:
+        face = _db.get_face(face_id)
+        if face:
+            return face
+    raise HTTPException(status_code=404, detail=f"Face {face_id} not found")
+
+
+@app.get("/api/faces/stats")
+def get_face_stats():
+    """얼굴 인식 시스템 통계"""
+    if not _face_recognizer:
+        return {}
+    return _face_recognizer.get_recognition_stats()
+
+
+# ── AI 분석 API ──
+
+@app.get("/api/ai/analyses")
+def get_ai_analyses(camera_id: str | None = None,
+                    limit: int = Query(20, ge=1, le=100)):
+    """AI 분석 결과 목록"""
+    if _ai_analyzer:
+        return {"analyses": _ai_analyzer.get_recent_results(limit, camera_id)}
+    if _db:
+        return {"analyses": _db.get_ai_analyses(camera_id, limit)}
+    return {"analyses": []}
+
+
+@app.get("/api/ai/latest/{camera_id}")
+def get_ai_latest(camera_id: str):
+    """특정 카메라의 최신 AI 분석 결과"""
+    if _ai_analyzer:
+        result = _ai_analyzer.get_latest_result(camera_id)
+        if result:
+            return result
+    raise HTTPException(status_code=404, detail="No analysis found")
+
+
+@app.get("/api/status")
+def get_status_v2():
+    """시스템 전체 상태 (얼굴 + AI 포함)"""
+    face_stats = _face_recognizer.get_recognition_stats() if _face_recognizer else {}
+    return {
+        "status": "running",
+        "timestamp": datetime.now().isoformat(),
+        "cameras_active": _camera_manager.camera_count if _camera_manager else 0,
+        "persons_tracked": _reid.get_person_count() if _reid else 0,
+        "faces_registered": face_stats.get("total", 0),
+        "faces_high_confidence": face_stats.get("high_confidence", 0),
+        "ai_enabled": bool(_ai_analyzer and _ai_analyzer.api_key),
+    }
+
+
 # ── 대시보드 HTML ──
 
 @app.get("/", response_class=HTMLResponse)
@@ -226,6 +313,30 @@ def dashboard_page():
         </div>
 
         <div class="card">
+            <h2>Face Recognition</h2>
+            <div class="stat-grid">
+                <div class="stat-item">
+                    <div class="stat-value" id="faces-total">-</div>
+                    <div class="stat-label">Registered Faces</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="faces-confident">-</div>
+                    <div class="stat-label">High Confidence</div>
+                </div>
+            </div>
+            <table class="person-table" style="margin-top:10px">
+                <thead><tr><th>Face ID</th><th>Samples</th><th>Confidence</th><th>Cameras</th></tr></thead>
+                <tbody id="face-list"></tbody>
+            </table>
+        </div>
+
+        <div class="card">
+            <h2>AI Scene Analysis</h2>
+            <div id="ai-status" style="margin-bottom:10px;font-size:0.85em;color:#888"></div>
+            <div class="event-list" id="ai-analyses"></div>
+        </div>
+
+        <div class="card">
             <h2>Behavior Stats (30d)</h2>
             <div id="behavior-stats"></div>
         </div>
@@ -246,18 +357,43 @@ def dashboard_page():
 
         async function refresh() {
             try {
-                const [status, analytics, events, persons, zones] = await Promise.all([
+                const [status, analytics, events, persons, zones, faces, aiData] = await Promise.all([
                     fetchJSON('/api/status'),
                     fetchJSON('/api/analytics/summary?days=30'),
                     fetchJSON('/api/events?limit=20'),
                     fetchJSON('/api/persons?limit=10'),
                     fetchJSON('/api/analytics/zones/live'),
+                    fetchJSON('/api/faces?limit=10'),
+                    fetchJSON('/api/ai/analyses?limit=5'),
                 ]);
 
                 document.getElementById('active-cameras').textContent = status.cameras_active;
                 document.getElementById('tracked-persons').textContent = status.persons_tracked;
                 document.getElementById('total-visitors').textContent = analytics.total_visitors;
                 document.getElementById('returning-count').textContent = (analytics.returning_visitors||[]).length;
+
+                // Faces
+                document.getElementById('faces-total').textContent = status.faces_registered || 0;
+                document.getElementById('faces-confident').textContent = status.faces_high_confidence || 0;
+                const fl = document.getElementById('face-list');
+                fl.innerHTML = (faces.faces||[]).map(f => {
+                    const confPct = Math.round((f.confidence||0)*100);
+                    const confColor = confPct>70?'#00ff88':confPct>40?'#ffaa00':'#ff4444';
+                    return `<tr><td>${f.face_id}</td><td>${f.sample_count}</td><td style="color:${confColor}">${confPct}%</td><td>${(f.camera_history||[]).join(', ')}</td></tr>`;
+                }).join('');
+
+                // AI Analyses
+                const aiEl = document.getElementById('ai-analyses');
+                const aiStatus = document.getElementById('ai-status');
+                aiStatus.textContent = status.ai_enabled ? 'AI Analysis: Active' : 'AI Analysis: No API key configured';
+                aiStatus.style.color = status.ai_enabled ? '#00ff88' : '#ff4444';
+                aiEl.innerHTML = (aiData.analyses||[]).map(a =>
+                    `<div class="event-item" style="flex-direction:column;gap:5px">
+                        <div style="display:flex;justify-content:space-between"><small style="color:#00d4ff">${a.camera_id}</small><small>${new Date(a.timestamp*1000).toLocaleTimeString()}</small></div>
+                        <div style="font-size:0.9em">${a.summary}</div>
+                        ${(a.notable_events||[]).length?'<div style="font-size:0.8em;color:#ffaa00">'+a.notable_events.join(' | ')+'</div>':''}
+                    </div>`
+                ).join('') || '<div style="color:#666;padding:10px">No analyses yet</div>';
 
                 // Events
                 const el = document.getElementById('event-list');

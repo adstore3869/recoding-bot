@@ -29,7 +29,9 @@ from src.camera_manager import MultiCameraManager, CameraConfig
 from src.detector import PersonDetector
 from src.tracker import MultiObjectTracker
 from src.reid import PersonReIdentifier
-from src.behavior import BehaviorAnalyzer, BehaviorType
+from src.behavior import BehaviorAnalyzer
+from src.face_recognition import FaceRecognizer
+from src.ai_analyzer import AIAnalyzer
 from src.database import TrackingDatabase
 from src.dashboard import app as dashboard_app, init_dashboard
 
@@ -91,8 +93,30 @@ class TrackingBot:
             interest_time_threshold=beh_cfg["interest_time_threshold"],
         )
 
+        # 7. 얼굴 인식기 (점진적 학습)
+        face_cfg = self.config.get("face_recognition", {})
+        self.face_recognizer = FaceRecognizer(
+            similarity_threshold=face_cfg.get("similarity_threshold", 0.55),
+            min_face_size=face_cfg.get("min_face_size", 40),
+            snapshot_dir=face_cfg.get("snapshot_dir", "data/faces"),
+        )
+        self._load_face_db()
+
+        # 8. AI 분석기 (외부 API)
+        ai_cfg = self.config.get("ai_analysis", {})
+        self.ai_analyzer = AIAnalyzer(
+            provider=ai_cfg.get("provider", "anthropic"),
+            api_key=ai_cfg.get("api_key"),
+            model=ai_cfg.get("model"),
+            analysis_interval=ai_cfg.get("interval", 10.0),
+            max_image_size=ai_cfg.get("max_image_size", 1024),
+        )
+
         # 대시보드 초기화
-        init_dashboard(self.db, self.reid, self.behavior, self.camera_manager)
+        init_dashboard(
+            self.db, self.reid, self.behavior, self.camera_manager,
+            self.face_recognizer, self.ai_analyzer,
+        )
 
         # 이벤트 버퍼 (DB 일괄 저장용)
         self._event_buffer: list[dict] = []
@@ -102,6 +126,10 @@ class TrackingBot:
         # Re-ID 특징 저장 간격
         self._reid_save_interval = 60.0  # 초
         self._last_reid_save = time.time()
+
+        # 얼굴 DB 저장 간격
+        self._face_save_interval = 30.0  # 초
+        self._last_face_save = time.time()
 
         logger.info("=== 초기화 완료 ===")
 
@@ -124,6 +152,37 @@ class TrackingBot:
                 logging.FileHandler(log_file, encoding="utf-8"),
             ],
         )
+
+    def _load_face_db(self):
+        """과거 얼굴 DB 로드"""
+        face_cfg = self.config.get("face_recognition", {})
+        db_path = face_cfg.get("db_path", "data/face_db.json")
+        self.face_recognizer.load_from_file(db_path)
+
+        # DB에서도 로드
+        db_faces = self.db.get_all_face_embeddings()
+        if db_faces:
+            self.face_recognizer.import_db(db_faces)
+            logger.info(f"DB에서 {len(db_faces)}명의 얼굴 데이터 로드")
+
+    def _save_face_db(self):
+        """얼굴 DB 저장"""
+        face_cfg = self.config.get("face_recognition", {})
+        db_path = face_cfg.get("db_path", "data/face_db.json")
+        self.face_recognizer.save_to_file(db_path)
+
+        # DB에도 저장
+        for fid, rec in self.face_recognizer.get_all_faces().items():
+            self.db.upsert_face(
+                face_id=fid,
+                sample_count=rec.sample_count,
+                confidence_score=rec.confidence_score,
+                first_seen=rec.first_seen,
+                last_seen=rec.last_seen,
+                camera_history=rec.camera_history,
+                embedding=rec.embedding.tolist(),
+                snapshot_path=rec.snapshot_path,
+            )
 
     def _load_reid_history(self):
         """과거 촬영 기록에서 인물 특징 데이터 로드"""
@@ -194,7 +253,7 @@ class TrackingBot:
                       timestamp: float) -> np.ndarray:
         """
         단일 프레임 처리 파이프라인:
-        감지 → 추적 → 재식별 → 행동 분석 → 시각화
+        감지 → 추적 → 재식별 → 얼굴인식 → 행동분석 → AI분석 → 시각화
         """
         # 1. 사람 감지
         detections = self.detector.detect(frame)
@@ -207,14 +266,22 @@ class TrackingBot:
         tracks = tracker.update(detections)
 
         if not tracks:
+            # 트랙이 없어도 AI 분석은 수행
+            self.ai_analyzer.analyze_frame_async(frame, camera_id)
             return frame
 
-        # 3. 인물 재식별 (Re-ID)
+        # 3. 인물 재식별 (Re-ID: 전신 기반)
         bboxes = [t.bbox for t in tracks]
         features = self.reid.extract_features(frame, bboxes)
         global_ids = self.reid.identify(features, camera_id)
 
-        # 4. 행동 분석 + 이벤트 수집
+        # 4. 얼굴 인식 (점진적 학습)
+        face_results = self.face_recognizer.process_frame(
+            frame, camera_id, person_bboxes=bboxes,
+        )
+        detected_face_ids = [f["face_id"] for f in face_results]
+
+        # 5. 행동 분석 + 이벤트 수집
         for track, global_id in zip(tracks, global_ids):
             events = self.behavior.analyze(
                 person_id=global_id,
@@ -235,13 +302,22 @@ class TrackingBot:
                     "metadata": event.metadata,
                 })
 
-        # 5. 시각화
-        annotated = self._draw_annotations(frame, tracks, global_ids)
+        # 6. AI 분석 (비동기, 주기적)
+        ai_result = self.ai_analyzer.analyze_frame_async(
+            frame, camera_id, face_ids=detected_face_ids,
+        )
+
+        # 7. 시각화
+        annotated = self._draw_annotations(
+            frame, tracks, global_ids, face_results,
+        )
         return annotated
 
     def _draw_annotations(self, frame: np.ndarray,
-                          tracks: list, global_ids: list[str]) -> np.ndarray:
-        """프레임에 트래킹 결과 시각화"""
+                          tracks: list, global_ids: list[str],
+                          face_results: list[dict] | None = None,
+                          ) -> np.ndarray:
+        """프레임에 트래킹 + 얼굴인식 결과 시각화"""
         # 존 영역 표시
         annotated = self.behavior.draw_zones(frame)
 
@@ -257,7 +333,6 @@ class TrackingBot:
             visits = person.total_visits if person else 1
             label = f"{gid} (V:{visits})"
 
-            # 배경 박스
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
             cv2.rectangle(annotated, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
             cv2.putText(annotated, label, (x1, y1 - 5),
@@ -270,10 +345,29 @@ class TrackingBot:
                 cv2.putText(annotated, zone_label, (x1, y2 + 15),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 0), 1)
 
+        # 얼굴 인식 결과 표시
+        if face_results:
+            for fr in face_results:
+                fx1, fy1, fx2, fy2 = fr["bbox"]
+                conf = fr["confidence"]
+                samples = fr["sample_count"]
+                fid = fr["face_id"]
+
+                # 신뢰도에 따른 색상 (낮음=빨강 → 높음=초록)
+                g = int(min(255, conf * 255))
+                r = int(min(255, (1 - conf) * 255))
+                face_color = (0, g, r)
+
+                cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), face_color, 2)
+                face_label = f"{fid} S:{samples} C:{conf:.0%}"
+                cv2.putText(annotated, face_label, (fx1, fy1 - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, face_color, 1)
+
         # 통계 오버레이
+        face_stats = self.face_recognizer.get_recognition_stats()
         stats_text = (
-            f"Persons: {self.reid.get_person_count()} | "
-            f"Tracks: {len(tracks)}"
+            f"Tracks: {len(tracks)} | "
+            f"Faces: {face_stats['total']} (Hi-Conf: {face_stats['high_confidence']})"
         )
         cv2.putText(annotated, stats_text, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
@@ -281,18 +375,30 @@ class TrackingBot:
         return annotated
 
     def _periodic_tasks(self):
-        """주기적 작업: 이벤트 버퍼 플러시, Re-ID 저장, DB 업데이트"""
+        """주기적 작업: 이벤트 버퍼 플러시, Re-ID 저장, 얼굴 DB 저장, AI 결과 저장"""
         now = time.time()
 
         # 이벤트 버퍼 플러시
         if now - self._last_flush_time >= self._buffer_flush_interval:
             self._flush_event_buffer()
+
+            # AI 분석 결과도 DB에 저장
+            for r in self.ai_analyzer.get_recent_results(limit=5):
+                self.db.save_ai_analysis(
+                    camera_id=r["camera_id"],
+                    provider=r["provider"],
+                    timestamp=r["timestamp"],
+                    summary=r["summary"],
+                    person_count=r["person_count"],
+                    persons=r["persons"],
+                    scene_description=r["scene_description"],
+                    notable_events=r["notable_events"],
+                )
             self._last_flush_time = now
 
         # Re-ID 특징 저장
         if now - self._last_reid_save >= self._reid_save_interval:
             self._save_reid_features()
-            # DB에 인물 정보 업데이트
             for gid, person in self.reid.get_all_persons().items():
                 self.db.upsert_person(
                     global_id=gid,
@@ -303,6 +409,11 @@ class TrackingBot:
                     camera_history=person.camera_history,
                 )
             self._last_reid_save = now
+
+        # 얼굴 DB 저장
+        if now - self._last_face_save >= self._face_save_interval:
+            self._save_face_db()
+            self._last_face_save = now
 
     def run(self, display: bool = True):
         """메인 루프 실행"""
@@ -370,6 +481,9 @@ class TrackingBot:
                 features=person.features.tolist(),
                 camera_history=person.camera_history,
             )
+
+        # 얼굴 DB 최종 저장
+        self._save_face_db()
 
         # 카메라 중지
         self.camera_manager.stop_all()

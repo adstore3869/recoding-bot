@@ -29,6 +29,26 @@ reid:
   feature_db_path: "data/reid_features.db"
   update_interval: 30           # 특징 업데이트 간격 (프레임)
 
+# ── 얼굴 인식 (점진적 학습) ──
+face_recognition:
+  similarity_threshold: 0.55    # 동일 얼굴 판정 임계값 (0~1, 높을수록 엄격)
+  min_face_size: 40             # 최소 얼굴 크기 (px)
+  snapshot_dir: "data/faces"    # 대표 얼굴 스냅샷 저장 경로
+  db_path: "data/face_db.json"  # 얼굴 DB 파일 경로
+  # 점진적 학습 원리:
+  #   - 처음 보는 얼굴 → 새 ID(FACE_XXXXXX) 자동 부여
+  #   - 같은 얼굴 재감지 시 임베딩을 이동 평균으로 업데이트
+  #   - sample_count ↑ → confidence ↑ → 인식률 자동 상승
+
+# ── AI 영상 분석 (외부 API) ──
+ai_analysis:
+  provider: "anthropic"         # anthropic / openai / google
+  # api_key: "sk-..."           # 여기에 직접 입력하거나 환경변수 사용
+  # 환경변수: ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY
+  model: null                   # null이면 provider별 기본 모델 사용
+  interval: 10.0                # 분석 주기 (초) — API 비용 관리
+  max_image_size: 1024          # API 전송 시 이미지 최대 크기 (px)
+
 behavior:
   zone_definitions:
     payment_zone: [[100, 200], [300, 200], [300, 400], [100, 400]]
