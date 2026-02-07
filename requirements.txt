@@ -1,0 +1,32 @@
+# Multi-Camera Tracking Bot Dependencies
+
+# Computer Vision
+opencv-python>=4.8.0
+ultralytics>=8.0.0          # YOLOv8 person detection
+
+# Deep Learning
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.24.0
+
+# Person Re-Identification
+torchreid>=0.2.5             # OSNet-based person re-id
+
+# Tracking
+scipy>=1.10.0
+lap>=0.4.0                   # Linear assignment problem solver
+
+# Database
+sqlalchemy>=2.0.0
+
+# Web Dashboard / API
+fastapi>=0.100.0
+uvicorn>=0.23.0
+jinja2>=3.1.0
+python-multipart>=0.0.6
+
+# Utilities
+pyyaml>=6.0
+Pillow>=10.0.0
+scikit-learn>=1.3.0
+pandas>=2.0.0

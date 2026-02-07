@@ -1,0 +1,306 @@
+"""
+실시간 대시보드 & REST API 서버
+- FastAPI 기반
+- 실시간 트래킹 현황, 분석 결과, 인물 조회 제공
+"""
+
+import logging
+import time
+from datetime import datetime
+
+from fastapi import FastAPI, Query, HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="Multi-Camera Tracking Dashboard", version="1.0.0")
+
+# 전역 참조 (메인 앱에서 주입)
+_db = None
+_reid = None
+_behavior = None
+_camera_manager = None
+
+
+def init_dashboard(db, reid, behavior, camera_manager):
+    global _db, _reid, _behavior, _camera_manager
+    _db = db
+    _reid = reid
+    _behavior = behavior
+    _camera_manager = camera_manager
+
+
+# ── REST API ──
+
+@app.get("/api/status")
+def get_status():
+    """시스템 전체 상태"""
+    return {
+        "status": "running",
+        "timestamp": datetime.now().isoformat(),
+        "cameras_active": _camera_manager.camera_count if _camera_manager else 0,
+        "persons_tracked": _reid.get_person_count() if _reid else 0,
+    }
+
+
+@app.get("/api/persons")
+def get_persons(limit: int = Query(50, ge=1, le=500)):
+    """현재 추적 중인 인물 목록"""
+    if not _reid:
+        return {"persons": []}
+
+    persons = _reid.get_all_persons()
+    result = []
+    for gid, p in list(persons.items())[:limit]:
+        result.append({
+            "global_id": p.global_id,
+            "first_seen": datetime.fromtimestamp(p.first_seen).isoformat(),
+            "last_seen": datetime.fromtimestamp(p.last_seen).isoformat(),
+            "total_visits": p.total_visits,
+            "camera_history": p.camera_history,
+        })
+
+    result.sort(key=lambda x: x["last_seen"], reverse=True)
+    return {"persons": result, "total": len(persons)}
+
+
+@app.get("/api/persons/{global_id}")
+def get_person_detail(global_id: str):
+    """특정 인물 상세 정보 + 행동 여정"""
+    if not _db:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+
+    person = _db.get_person(global_id)
+    if not person:
+        raise HTTPException(status_code=404, detail=f"Person {global_id} not found")
+
+    journey = _db.get_person_journey(global_id)
+    behavior_state = _behavior.get_person_state(global_id) if _behavior else None
+
+    return {
+        "person": person,
+        "journey": journey,
+        "current_zone": behavior_state.current_zone if behavior_state else None,
+        "total_dwell_time": behavior_state.total_dwell_time if behavior_state else 0,
+    }
+
+
+@app.get("/api/analytics/summary")
+def get_analytics_summary(days: int = Query(30, ge=1, le=365)):
+    """전체 분석 요약"""
+    if not _db:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+
+    return {
+        "period_days": days,
+        "total_visitors": _db.get_visit_count(days),
+        "behavior_stats": _db.get_behavior_stats(days),
+        "peak_hours": _db.get_peak_hours(days),
+        "returning_visitors": _db.get_returning_visitors(days),
+        "zone_analytics": _db.get_zone_analytics(days),
+    }
+
+
+@app.get("/api/analytics/zones")
+def get_zone_analytics(days: int = Query(30, ge=1, le=365)):
+    """존별 분석"""
+    if not _db:
+        raise HTTPException(status_code=503, detail="Database not initialized")
+    return _db.get_zone_analytics(days)
+
+
+@app.get("/api/analytics/zones/live")
+def get_live_zone_occupancy():
+    """실시간 존별 인원 현황"""
+    if not _behavior:
+        return {}
+    return _behavior.get_zone_occupancy()
+
+
+@app.get("/api/events")
+def get_recent_events(limit: int = Query(100, ge=1, le=1000)):
+    """최근 행동 이벤트"""
+    if not _behavior:
+        return {"events": []}
+
+    events = _behavior.get_all_events()[-limit:]
+    return {
+        "events": [
+            {
+                "person_id": e.person_id,
+                "camera_id": e.camera_id,
+                "behavior_type": e.behavior_type.value,
+                "timestamp": datetime.fromtimestamp(e.timestamp).isoformat(),
+                "zone_name": e.zone_name,
+                "duration": e.duration,
+            }
+            for e in reversed(events)
+        ]
+    }
+
+
+# ── 대시보드 HTML ──
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard_page():
+    return """
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multi-Camera Tracking Dashboard</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', sans-serif; background: #0f0f23; color: #e0e0e0; }
+        .header { background: #1a1a3e; padding: 20px 30px; border-bottom: 2px solid #00d4ff; }
+        .header h1 { color: #00d4ff; font-size: 1.5em; }
+        .container { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; padding: 20px; }
+        .card { background: #1a1a3e; border-radius: 12px; padding: 20px; border: 1px solid #2a2a5e; }
+        .card h2 { color: #00d4ff; margin-bottom: 15px; font-size: 1.1em; }
+        .stat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+        .stat-item { background: #0f0f23; padding: 15px; border-radius: 8px; text-align: center; }
+        .stat-value { font-size: 2em; font-weight: bold; color: #00ff88; }
+        .stat-label { font-size: 0.85em; color: #888; margin-top: 5px; }
+        .event-list { max-height: 400px; overflow-y: auto; }
+        .event-item { padding: 10px; border-bottom: 1px solid #2a2a5e; display: flex; justify-content: space-between; }
+        .event-type { padding: 2px 8px; border-radius: 4px; font-size: 0.8em; font-weight: bold; }
+        .event-type.entrance { background: #00ff8833; color: #00ff88; }
+        .event-type.payment { background: #ff444433; color: #ff4444; }
+        .event-type.interest { background: #ffaa0033; color: #ffaa00; }
+        .event-type.dwelling { background: #00aaff33; color: #00aaff; }
+        .event-type.browsing { background: #aa44ff33; color: #aa44ff; }
+        .person-table { width: 100%; border-collapse: collapse; }
+        .person-table th, .person-table td { padding: 8px 12px; text-align: left; border-bottom: 1px solid #2a2a5e; }
+        .person-table th { color: #00d4ff; }
+        .zone-bar { height: 24px; background: #0f0f23; border-radius: 4px; margin: 5px 0; overflow: hidden; }
+        .zone-fill { height: 100%; border-radius: 4px; transition: width 0.5s; display: flex; align-items: center; padding: 0 8px; font-size: 0.8em; }
+        #refresh-time { color: #666; font-size: 0.85em; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>Multi-Camera Tracking Dashboard</h1>
+        <span id="refresh-time"></span>
+    </div>
+    <div class="container">
+        <div class="card">
+            <h2>System Status</h2>
+            <div class="stat-grid">
+                <div class="stat-item">
+                    <div class="stat-value" id="active-cameras">-</div>
+                    <div class="stat-label">Active Cameras</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="tracked-persons">-</div>
+                    <div class="stat-label">Tracked Persons</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="total-visitors">-</div>
+                    <div class="stat-label">Total Visitors (30d)</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-value" id="returning-count">-</div>
+                    <div class="stat-label">Returning Visitors</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>Zone Occupancy (Live)</h2>
+            <div id="zone-occupancy"></div>
+        </div>
+
+        <div class="card">
+            <h2>Recent Events</h2>
+            <div class="event-list" id="event-list"></div>
+        </div>
+
+        <div class="card">
+            <h2>Recent Persons</h2>
+            <table class="person-table">
+                <thead><tr><th>ID</th><th>Visits</th><th>Last Seen</th><th>Cameras</th></tr></thead>
+                <tbody id="person-list"></tbody>
+            </table>
+        </div>
+
+        <div class="card">
+            <h2>Behavior Stats (30d)</h2>
+            <div id="behavior-stats"></div>
+        </div>
+
+        <div class="card">
+            <h2>Peak Hours (30d)</h2>
+            <div id="peak-hours"></div>
+        </div>
+    </div>
+
+    <script>
+        const COLORS = {entrance:'#00ff88',payment:'#ff4444',interest:'#ffaa00',dwelling:'#00aaff',browsing:'#aa44ff',passing:'#666',exit:'#888'};
+
+        async function fetchJSON(url) {
+            const r = await fetch(url);
+            return r.json();
+        }
+
+        async function refresh() {
+            try {
+                const [status, analytics, events, persons, zones] = await Promise.all([
+                    fetchJSON('/api/status'),
+                    fetchJSON('/api/analytics/summary?days=30'),
+                    fetchJSON('/api/events?limit=20'),
+                    fetchJSON('/api/persons?limit=10'),
+                    fetchJSON('/api/analytics/zones/live'),
+                ]);
+
+                document.getElementById('active-cameras').textContent = status.cameras_active;
+                document.getElementById('tracked-persons').textContent = status.persons_tracked;
+                document.getElementById('total-visitors').textContent = analytics.total_visitors;
+                document.getElementById('returning-count').textContent = (analytics.returning_visitors||[]).length;
+
+                // Events
+                const el = document.getElementById('event-list');
+                el.innerHTML = (events.events||[]).map(e =>
+                    `<div class="event-item"><span class="event-type ${e.behavior_type}">${e.behavior_type}</span><span>${e.person_id}</span><span>${e.timestamp.split('T')[1]?.substring(0,8)||''}</span></div>`
+                ).join('');
+
+                // Persons
+                const pl = document.getElementById('person-list');
+                pl.innerHTML = (persons.persons||[]).map(p =>
+                    `<tr><td>${p.global_id}</td><td>${p.total_visits}</td><td>${p.last_seen.split('T')[1]?.substring(0,8)||''}</td><td>${(p.camera_history||[]).join(', ')}</td></tr>`
+                ).join('');
+
+                // Zone occupancy
+                const zo = document.getElementById('zone-occupancy');
+                const maxOcc = Math.max(1, ...Object.values(zones));
+                zo.innerHTML = Object.entries(zones).map(([name, count]) =>
+                    `<div><small>${name}</small><div class="zone-bar"><div class="zone-fill" style="width:${(count/maxOcc)*100}%;background:#00d4ff">${count}</div></div></div>`
+                ).join('');
+
+                // Behavior stats
+                const bs = document.getElementById('behavior-stats');
+                const bstats = analytics.behavior_stats || {};
+                const maxB = Math.max(1, ...Object.values(bstats));
+                bs.innerHTML = Object.entries(bstats).map(([type, count]) =>
+                    `<div><small>${type}</small><div class="zone-bar"><div class="zone-fill" style="width:${(count/maxB)*100}%;background:${COLORS[type]||'#666'}">${count}</div></div></div>`
+                ).join('');
+
+                // Peak hours
+                const ph = document.getElementById('peak-hours');
+                const hours = analytics.peak_hours || {};
+                const maxH = Math.max(1, ...Object.values(hours));
+                ph.innerHTML = Array.from({length:24},(_, i) => i).map(h =>
+                    `<div style="display:inline-block;width:${100/24}%;vertical-align:bottom;text-align:center"><div style="height:${((hours[h]||0)/maxH)*80}px;background:#00d4ff;margin:0 1px;border-radius:2px 2px 0 0"></div><small style="font-size:0.6em">${h}</small></div>`
+                ).join('');
+
+                document.getElementById('refresh-time').textContent = 'Updated: ' + new Date().toLocaleTimeString();
+            } catch(e) { console.error('Refresh error:', e); }
+        }
+
+        refresh();
+        setInterval(refresh, 3000);
+    </script>
+</body>
+</html>
+"""

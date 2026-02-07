@@ -1,0 +1,50 @@
+# Multi-Camera Tracking Bot Configuration
+
+cameras:
+  - id: "cam_01"
+    name: "입구 카메라"
+    source: 0                    # 0=웹캠, rtsp://... URL, 또는 영상 파일 경로
+    fps: 30
+    resolution: [1920, 1080]
+  - id: "cam_02"
+    name: "매장 내부 카메라"
+    source: 1
+    fps: 30
+    resolution: [1920, 1080]
+
+detection:
+  model: "yolov8n.pt"           # yolov8n/s/m/l/x
+  confidence_threshold: 0.5
+  person_class_id: 0
+  device: "auto"                # auto, cpu, cuda:0
+
+tracking:
+  max_age: 70                   # 프레임 수: 트랙 유지 최대 시간
+  min_hits: 3                   # 트랙 확정 최소 감지 수
+  iou_threshold: 0.3
+
+reid:
+  model: "osnet_x1_0"           # Person Re-ID 모델
+  distance_threshold: 0.4       # 동일 인물 판정 임계값
+  feature_db_path: "data/reid_features.db"
+  update_interval: 30           # 특징 업데이트 간격 (프레임)
+
+behavior:
+  zone_definitions:
+    payment_zone: [[100, 200], [300, 200], [300, 400], [100, 400]]
+    interest_zone: [[400, 100], [600, 100], [600, 350], [400, 350]]
+    entrance_zone: [[0, 0], [200, 0], [200, 500], [0, 500]]
+  dwell_time_threshold: 5.0     # 체류 판정 최소 시간 (초)
+  interest_time_threshold: 3.0  # 관심 판정 최소 시간 (초)
+
+database:
+  url: "sqlite:///data/tracking.db"
+  echo: false
+
+dashboard:
+  host: "0.0.0.0"
+  port: 8000
+
+logging:
+  level: "INFO"
+  file: "logs/tracker.log"
